@@ -104,16 +104,18 @@ Pushes that do not change the version are skipped cleanly without failing the wo
 
 #### Authentication
 
-The workflow supports two authentication modes:
+The workflow uses **npm Trusted Publishing (OIDC)** with no long-lived npm token.
 
-- **npm Trusted Publishing (recommended, no long-lived token):**
-  1. Publish the first version once manually (`npm publish --access public`).
-  2. On npmjs.com, open the package settings and add a Trusted Publisher:
-     - Publisher: GitHub Actions
-     - Repository: `sasanazizi/opencode-provider-failover`
-     - Workflow filename: `publish.yml`
-  3. Leave the `NPM_TOKEN` secret unset. The workflow already grants `id-token: write` and uses the latest npm CLI for OIDC trusted publishing.
-- **Granular npm access token:** add an npm granular access token with publish permission and "bypass 2FA" enabled as the repository secret `NPM_TOKEN` in GitHub (`Settings -> Secrets and variables -> Actions`). The workflow uses it automatically when present.
+One-time setup on npmjs.com:
+
+1. Open the package settings for `opencode-provider-failover`.
+2. Add a Trusted Publisher:
+   - Publisher: GitHub Actions
+   - Repository: `sasanazizi/opencode-provider-failover`
+   - Workflow filename: `publish.yml`
+   - Environment: leave empty
+   - Permission: allow publish
+3. Do not set `NODE_AUTH_TOKEN` or `NPM_TOKEN`; the workflow grants `id-token: write` and uses the latest npm CLI to mint a short-lived OIDC token during the run.
 
 ### Manual publishing
 
