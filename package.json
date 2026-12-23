@@ -1,0 +1,44 @@
+{
+  "name": "opencode-provider-failover",
+  "version": "1.0.0",
+  "description": "OpenCode plugin that fails over to a secondary provider/model on network errors and returns to the primary after a configurable duration.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "bin": {
+    "opencode-provider-failover": "./bin/cli.mjs"
+  },
+  "files": [
+    "src",
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check src/index.js && node --check bin/cli.mjs"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "failover",
+    "fallback",
+    "provider",
+    "model",
+    "network"
+  ],
+  "license": "MIT",
+  "author": "Sasan",
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sasanazizi/opencode-provider-failover.git"
+  },
+  "homepage": "https://github.com/sasanazizi/opencode-provider-failover#readme",
+  "bugs": {
+    "url": "https://github.com/sasanazizi/opencode-provider-failover/issues"
+  }
+}
