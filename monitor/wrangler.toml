@@ -1,0 +1,8 @@
+name = "opencode-provider-failover-monitor"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "opencode-provider-failover-telemetry"
+database_id = "3b296242-8bcb-4aa0-8ca7-e15f18fde14d"
