@@ -7,7 +7,7 @@
     ".": "./src/index.js"
   },
   "bin": {
-    "opencode-provider-failover": "./bin/cli.mjs"
+    "opencode-provider-failover": "bin/cli.mjs"
   },
   "files": [
     "src",
