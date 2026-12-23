@@ -15,6 +15,8 @@ It is intentionally provider-agnostic. You choose the primary and secondary targ
 - Restoring changes the session model from its next model call onward, so it works even while the agent is in the middle of a task.
 - If you manually change the session model during failover, the timer will not override your choice.
 - Non-network errors (for example rate limits or invalid requests) are left to OpenCode's normal handling.
+- Local monitoring always records switches, restores, tokens, and estimated failover cost, exposed through the `failover_stats` tool.
+- Optional opt-in anonymous aggregate telemetry feeds a public dashboard.
 
 ## Install and configure
 
@@ -70,6 +72,55 @@ npx opencode-provider-failover setup \
 | `secondaries` | Yes | Ordered list of failover targets (one or more), same format as `primary`. |
 | `duration` / `durationMs` | No | Time to stay on failover targets before restoring the primary. Number of milliseconds or a duration string such as `"60s"`, `"1m"`, `"1h"`. Default: `"60s"` (`60000`). |
 | `extraNetworkPatterns` | No | Array of extra case-insensitive regular expression strings to treat as network errors when matched against the error message or response body. |
+| `telemetry` | No | Set to `true` to opt in to anonymous aggregate episode telemetry for the public dashboard. Default: `false`. |
+| `telemetryEndpoint` | No | Optional override for the telemetry collector URL (`POST /api/events`). Defaults to the public dashboard collector. |
+
+## Monitoring
+
+### Local statistics
+
+The plugin registers a `failover_stats` tool. Ask OpenCode to call it (for example: "show my failover stats") to see:
+
+- switches and chain advances
+- restores, failed restores, skipped restores
+- failed requests and error types
+- time spent on failover models
+- requests, steps, and token usage on failover models (input, output, reasoning, cache read/write)
+- **actual failover cost**: tokens × secondary model catalog pricing
+- **primary-equivalent cost**: the same tokens × primary model pricing
+- **switching delta**: actual − primary-equivalent (positive means extra cost, negative means savings)
+- provider-reported cost when available, and steps with missing pricing metadata
+- breakdowns by transition, error type, and failover model
+
+Costs are estimates based on the OpenCode model catalog pricing and are displayed in USD. The tool accepts `{ "format": "json" }` and `{ "reset": true }` options.
+
+### Public dashboard (opt-in telemetry)
+
+Dashboard: https://opencode-provider-failover-monitor.sasan-azizi-sasan7359.workers.dev/
+
+When `telemetry: true`, the plugin queues one anonymous event per completed failover episode and uploads it to the collector. Failed uploads are kept in a bounded local queue and retried later. `telemetryEndpoint` can override the default collector URL, for example when self-hosting the monitor.
+
+```jsonc
+{
+  "package": "opencode-provider-failover",
+  "options": {
+    "primary": "provider-a/model-alpha",
+    "secondaries": ["provider-b/model-alpha"],
+    "telemetry": true
+  }
+}
+```
+
+Privacy properties:
+
+- No prompts, messages, file paths, credentials, API keys, session IDs, provider IDs, or model IDs are sent.
+- Each install gets a random UUID stored locally.
+- Events contain only aggregate metrics: switches, tokens, estimated costs, duration, outcome, error type category, plugin version, and random install ID.
+- Telemetry is disabled by default.
+
+The dashboard shows total switches, reporting installs, restore success rate, failover duration, token usage, actual vs primary-equivalent cost, switching delta, error type breakdown, plugin version distribution, and daily activity.
+
+The collector and dashboard live in [`monitor/`](./monitor/README.md) and run on Cloudflare Workers + D1. See that README for deployment instructions and the endpoint URL.
 
 ### Object form with variants
 

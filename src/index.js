@@ -1,6 +1,26 @@
+import {
+  PLUGIN_VERSION,
+  addModelTokens,
+  addTokens,
+  buildTelemetryEvent,
+  costForUsage,
+  emptyEpisode,
+  emptyModelStats,
+  emptyStats,
+  normalizeStats,
+  normalizeUsage,
+  summarizeStats,
+} from "./metrics.js";
+
 const PLUGIN_ID = "provider-failover";
 const DEFAULT_DURATION_MS = 60_000;
 const MAX_DURATION_MS = 2_147_483_647;
+const STATS_STORAGE_KEY = "stats:v1";
+const TELEMETRY_QUEUE_KEY = "telemetryQueue:v1";
+const TELEMETRY_INSTALL_KEY = "telemetryInstallId:v1";
+const MAX_TELEMETRY_QUEUE = 100;
+const DEFAULT_TELEMETRY_ENDPOINT =
+  "https://opencode-provider-failover-monitor.sasan-azizi-sasan7359.workers.dev/api/events";
 
 const NETWORK_ERROR_PATTERN =
   /APIConnectionError|APITimeoutError|connection (?:closed|reset|refused|aborted|error|timed out)|socket hang up|fetch failed|network (?:error|is unreachable|unreachable|down)|timed out|timeout|ECONNREFUSED|ECONNRESET|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EPIPE|temporary failure in name resolution|no route to host|host is down|host unreachable|broken pipe|unexpected EOF|EOF occurred|premature close|other side closed|bad gateway|service unavailable|gateway timeout|no healthy upstream|upstream connect error|TLS handshake|SSL routines|self[ -]signed certificate|certificate has expired/i;
@@ -153,12 +173,21 @@ export function parseConfig(raw) {
     }
   });
 
+  const telemetryEndpoint =
+    typeof raw.telemetryEndpoint === "string" && raw.telemetryEndpoint.trim() !== ""
+      ? raw.telemetryEndpoint.trim()
+      : DEFAULT_TELEMETRY_ENDPOINT;
+
   return {
     primary,
     secondaries,
     chain: [primary, ...secondaries],
     durationMs,
     extraPatterns,
+    telemetry: {
+      enabled: raw.telemetry === true,
+      endpoint: telemetryEndpoint,
+    },
   };
 }
 
@@ -226,6 +255,30 @@ function modelKey(model) {
   return `${model?.providerID ?? ""}/${model?.id ?? ""}`;
 }
 
+function errorTypeOf(error) {
+  const type = error?.type;
+  return typeof type === "string" && type.trim() !== "" ? type.trim() : "unknown";
+}
+
+function fetchWithTimeout(url, options, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(url, { ...options, signal: controller.signal }).finally(() =>
+    clearTimeout(timer),
+  );
+}
+
+function parseTelemetryEndpoint(value) {
+  if (!value) return undefined;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+    return url.toString();
+  } catch {
+    return undefined;
+  }
+}
+
 export default {
   id: PLUGIN_ID,
   async setup(ctx) {
@@ -241,6 +294,295 @@ export default {
 
     const failovers = new Map();
     const locks = new Map();
+    const stepModels = new Map();
+
+    const memoryStorage = new Map();
+    const storage = ctx.storage ?? {
+      async get(key) {
+        return memoryStorage.get(key);
+      },
+      async set(key, value) {
+        memoryStorage.set(key, value);
+      },
+      async remove(key) {
+        memoryStorage.delete(key);
+      },
+    };
+
+    async function storageGet(key) {
+      try {
+        return await storage.get(key);
+      } catch {
+        return undefined;
+      }
+    }
+
+    async function storageSet(key, value) {
+      try {
+        await storage.set(key, value);
+      } catch (err) {
+        console.warn(`[${PLUGIN_ID}] failed to save ${key}: ${err?.message ?? err}`);
+      }
+    }
+
+    let stats = normalizeStats(await storageGet(STATS_STORAGE_KEY));
+    let telemetryQueue = await loadTelemetryQueue();
+    let installId = await storageGet(TELEMETRY_INSTALL_KEY);
+    if (typeof installId !== "string" || installId === "") {
+      installId =
+        globalThis.crypto?.randomUUID?.() ??
+        `install-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      await storageSet(TELEMETRY_INSTALL_KEY, installId);
+    }
+
+    let telemetryEnabled = config.telemetry.enabled;
+    let telemetryEndpoint = config.telemetry.endpoint;
+    if (telemetryEnabled) {
+      const parsedEndpoint = parseTelemetryEndpoint(telemetryEndpoint);
+      if (!parsedEndpoint) {
+        console.warn(
+          `[${PLUGIN_ID}] telemetry disabled: options.telemetryEndpoint must be a valid http(s) URL when telemetry is true`,
+        );
+        telemetryEnabled = false;
+      } else {
+        telemetryEndpoint = parsedEndpoint;
+      }
+    }
+
+    let disposed = false;
+    let persistTimer;
+    function schedulePersist() {
+      stats.updatedAt = Date.now();
+      if (persistTimer) return;
+      persistTimer = setTimeout(() => {
+        persistTimer = undefined;
+        void storageSet(STATS_STORAGE_KEY, stats);
+      }, 500);
+    }
+
+    async function flushStats() {
+      if (persistTimer) {
+        clearTimeout(persistTimer);
+        persistTimer = undefined;
+      }
+      stats.updatedAt = Date.now();
+      await storageSet(STATS_STORAGE_KEY, stats);
+    }
+
+    async function loadTelemetryQueue() {
+      const raw = await storageGet(TELEMETRY_QUEUE_KEY);
+      if (!Array.isArray(raw)) return [];
+      return raw.filter((item) => item && typeof item === "object").slice(-MAX_TELEMETRY_QUEUE);
+    }
+
+    let telemetryFlushing = false;
+    let telemetryRetryTimer;
+    async function flushTelemetry() {
+      if (!telemetryEnabled || telemetryFlushing || telemetryQueue.length === 0) return;
+      telemetryFlushing = true;
+      try {
+        while (!disposed && telemetryQueue.length > 0) {
+          const response = await fetchWithTimeout(
+            telemetryEndpoint,
+            {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "user-agent": `opencode-provider-failover/${PLUGIN_VERSION}`,
+              },
+              body: JSON.stringify(telemetryQueue[0]),
+            },
+            10_000,
+          );
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          telemetryQueue.shift();
+          await storageSet(TELEMETRY_QUEUE_KEY, telemetryQueue);
+        }
+      } catch (err) {
+        console.warn(
+          `[${PLUGIN_ID}] telemetry upload failed (will retry later): ${err?.message ?? err}`,
+        );
+        if (!disposed && !telemetryRetryTimer) {
+          telemetryRetryTimer = setTimeout(() => {
+            telemetryRetryTimer = undefined;
+            void flushTelemetry();
+          }, 60_000);
+        }
+      } finally {
+        telemetryFlushing = false;
+      }
+    }
+
+    function enqueueTelemetry(episode) {
+      if (!telemetryEnabled) return;
+      telemetryQueue.push(
+        buildTelemetryEvent({
+          episode,
+          installId,
+          pluginVersion: PLUGIN_VERSION,
+        }),
+      );
+      if (telemetryQueue.length > MAX_TELEMETRY_QUEUE) {
+        telemetryQueue.splice(0, telemetryQueue.length - MAX_TELEMETRY_QUEUE);
+      }
+      void storageSet(TELEMETRY_QUEUE_KEY, telemetryQueue).then(() => flushTelemetry());
+    }
+
+    async function listModels() {
+      try {
+        const result = await ctx.model.list();
+        return unwrapList(result);
+      } catch {
+        return [];
+      }
+    }
+
+    let modelsCatalog = await listModels();
+
+    function ensureModelStats(key) {
+      if (!stats.byModel[key]) stats.byModel[key] = emptyModelStats();
+      return stats.byModel[key];
+    }
+
+    function recordFailure(errorType, state) {
+      stats.failedRequests += 1;
+      stats.byErrorType[errorType] = (stats.byErrorType[errorType] ?? 0) + 1;
+      if (state?.episode) state.episode.failedRequests += 1;
+    }
+
+    function recordTransition(fromModel, toModel, state) {
+      stats.switches += 1;
+      if (state) {
+        stats.chainAdvances += 1;
+        if (state.episode) {
+          state.episode.switches += 1;
+          state.episode.chainAdvances += 1;
+        }
+      }
+      const key = `${modelKey(fromModel)} -> ${modelKey(toModel)}`;
+      stats.byTransition[key] = (stats.byTransition[key] ?? 0) + 1;
+      ensureModelStats(modelKey(toModel)).switches += 1;
+    }
+
+    function recordFailoverUsage(sessionID, modelRef, usageInput, reportedCostInput, kind) {
+      const activeState = failovers.get(sessionID);
+      let targetModel = modelRef;
+      let modelInfo;
+
+      if (modelRef) {
+        const chainIndex = config.chain.findIndex((target) =>
+          matchesModel(modelsCatalog, target, modelRef),
+        );
+        if (chainIndex <= 0) return;
+        modelInfo =
+          findModel(modelsCatalog, modelRef) ??
+          (activeState && matchesModel(modelsCatalog, activeState.current, modelRef)
+            ? activeState.currentInfo
+            : undefined);
+      } else {
+        if (!activeState) return;
+        targetModel = activeState.current;
+        modelInfo = activeState.currentInfo;
+      }
+
+      const usage = normalizeUsage(usageInput);
+      const reportedCost = Number.isFinite(Number(reportedCostInput))
+        ? Number(reportedCostInput)
+        : 0;
+      const primaryInfo = findModel(modelsCatalog, config.primary);
+      const actualCost = costForUsage(usage, modelInfo);
+      const primaryEquivalentCost = costForUsage(usage, primaryInfo);
+      const deltaCost =
+        actualCost !== null && primaryEquivalentCost !== null
+          ? actualCost - primaryEquivalentCost
+          : null;
+
+      const key = modelKey(targetModel);
+      const modelStats = ensureModelStats(key);
+      const episode = activeState?.episode;
+
+      stats.requestsOnFailover += 1;
+      modelStats.requests += 1;
+      if (episode) episode.requests += 1;
+      if (kind === "step") {
+        stats.stepsOnFailover += 1;
+        modelStats.steps += 1;
+        if (episode) episode.steps += 1;
+      }
+
+      addTokens(stats.tokens, usage);
+      addModelTokens(modelStats, usage);
+      if (episode) addTokens(episode.tokens, usage);
+
+      stats.providerReportedCost += reportedCost;
+      if (episode) episode.providerReportedCost += reportedCost;
+
+      if (actualCost !== null) {
+        stats.actualCost += actualCost;
+        modelStats.actualCost += actualCost;
+        if (episode) episode.actualCost += actualCost;
+      }
+      if (primaryEquivalentCost !== null) {
+        stats.primaryEquivalentCost += primaryEquivalentCost;
+        modelStats.primaryEquivalentCost += primaryEquivalentCost;
+        if (episode) episode.primaryEquivalentCost += primaryEquivalentCost;
+      }
+      if (deltaCost !== null) {
+        stats.deltaCost += deltaCost;
+        if (episode) episode.deltaCost += deltaCost;
+      } else {
+        stats.unknownCostSteps += 1;
+        if (episode) episode.unknownCostSteps += 1;
+      }
+
+      schedulePersist();
+    }
+
+    function handleMonitorEvent(event) {
+      const data = event?.data ?? event?.properties;
+      if (!data || typeof data !== "object") return;
+
+      if (event.type === "session.step.started") {
+        const { sessionID, assistantMessageID, model } = data;
+        if (!sessionID || !assistantMessageID || !model) return;
+        if (stepModels.size > 5000) stepModels.clear();
+        stepModels.set(`${sessionID}:${assistantMessageID}`, model);
+        return;
+      }
+
+      if (event.type === "session.step.ended") {
+        const { sessionID, assistantMessageID, cost, tokens } = data;
+        if (!sessionID || !assistantMessageID) return;
+        const key = `${sessionID}:${assistantMessageID}`;
+        const modelRef = stepModels.get(key);
+        stepModels.delete(key);
+        if (!modelRef) return;
+        recordFailoverUsage(sessionID, modelRef, tokens, cost, "step");
+        return;
+      }
+
+      if (event.type === "session.usage.recorded") {
+        const { sessionID, cost, tokens } = data;
+        if (!sessionID) return;
+        recordFailoverUsage(sessionID, undefined, tokens, cost, "auxiliary");
+      }
+    }
+
+    const eventController = new AbortController();
+    const eventTask = (async () => {
+      try {
+        for await (const event of ctx.event.subscribe({
+          signal: eventController.signal,
+          types: ["session.step.started", "session.step.ended", "session.usage.recorded"],
+        })) {
+          handleMonitorEvent(event);
+        }
+      } catch (err) {
+        if (!eventController.signal.aborted) {
+          console.warn(`[${PLUGIN_ID}] monitoring event stream stopped: ${err?.message ?? err}`);
+        }
+      }
+    })();
 
     async function withSessionLock(sessionID, fn) {
       const previous = locks.get(sessionID) ?? Promise.resolve();
@@ -259,19 +601,16 @@ export default {
       }
     }
 
-    async function listModels() {
-      try {
-        const result = await ctx.model.list();
-        return unwrapList(result);
-      } catch {
-        return [];
-      }
-    }
-
     async function restore(sessionID) {
       const state = failovers.get(sessionID);
       if (!state) return;
       failovers.delete(sessionID);
+
+      const elapsed = Math.max(0, Date.now() - state.startedAt);
+      stats.failoverMs += elapsed;
+      if (state.episode) state.episode.durationMs = elapsed;
+
+      let outcome = "failed";
       try {
         const result = await ctx.session.get({ sessionID });
         const session = result?.data ?? result;
@@ -281,23 +620,36 @@ export default {
           current.providerID !== state.current.providerID ||
           current.id !== state.current.id
         ) {
+          outcome = "skipped";
+          stats.restoreSkipped += 1;
           console.warn(
             `[${PLUGIN_ID}] not restoring ${sessionID}: model changed to ${modelKey(current) || "unknown"}`,
           );
-          return;
+        } else {
+          await ctx.session.switchModel({
+            sessionID,
+            model: { ...config.primary },
+          });
+          outcome = "restored";
+          stats.restores += 1;
+          console.warn(
+            `[${PLUGIN_ID}] restored ${sessionID} to ${config.primary.providerID}/${config.primary.id}`,
+          );
         }
-        await ctx.session.switchModel({
-          sessionID,
-          model: { ...config.primary },
-        });
-        console.warn(
-          `[${PLUGIN_ID}] restored ${sessionID} to ${config.primary.providerID}/${config.primary.id}`,
-        );
       } catch (err) {
+        outcome = "failed";
+        stats.restoreFailures += 1;
         console.warn(
           `[${PLUGIN_ID}] failed to restore ${sessionID}: ${err?.message ?? err}`,
         );
       }
+
+      if (state.episode) {
+        state.episode.outcome = outcome;
+        state.episode.durationMs = elapsed;
+        enqueueTelemetry(state.episode);
+      }
+      schedulePersist();
     }
 
     function scheduleRestore(sessionID, state) {
@@ -312,25 +664,35 @@ export default {
 
       await withSessionLock(event.sessionID, async () => {
         const models = await listModels();
+        if (models.length > 0) modelsCatalog = models;
         const chain = config.chain;
         const failedIndex = chain.findIndex((target) =>
           matchesModel(models, target, event.model),
         );
         if (failedIndex === -1) return;
 
+        const errorType = errorTypeOf(event.error);
         try {
           const state = failovers.get(event.sessionID);
           if (state) {
+            recordFailure(errorType, state);
             const currentIndex = chain.findIndex((target) =>
               matchesModel(models, target, state.current),
             );
 
             if (failedIndex === currentIndex) {
               const next = nextAvailable(models, chain, failedIndex + 1);
-              if (!next) return;
+              if (!next) {
+                schedulePersist();
+                return;
+              }
+              const previous = state.current;
               await ctx.session.switchModel({ sessionID: event.sessionID, model: next });
+              recordTransition(previous, next, state);
               state.current = next;
+              state.currentInfo = findModel(models, next) ?? state.currentInfo;
               event.decision = { retry: true, delay: 0 };
+              schedulePersist();
               console.warn(
                 `[${PLUGIN_ID}] ${event.sessionID}: network error on ${modelKey(event.model)}; switched to ${modelKey(next)}`,
               );
@@ -346,20 +708,42 @@ export default {
                 model: state.current,
               });
               event.decision = { retry: true, delay: 0 };
+              schedulePersist();
               return;
             }
 
+            schedulePersist();
             return;
           }
 
           const next = nextAvailable(models, chain, failedIndex + 1);
-          if (!next) return;
+          if (!next) {
+            recordFailure(errorType, undefined);
+            schedulePersist();
+            return;
+          }
 
           await ctx.session.switchModel({ sessionID: event.sessionID, model: next });
-          const newState = { current: next, timer: undefined };
+          const now = Date.now();
+          const episode = emptyEpisode(now, errorType);
+          episode.failedRequests = 1;
+          const newState = {
+            current: next,
+            currentInfo: findModel(models, next),
+            timer: undefined,
+            startedAt: now,
+            episode,
+          };
           failovers.set(event.sessionID, newState);
+
+          stats.failedRequests += 1;
+          stats.byErrorType[errorType] = (stats.byErrorType[errorType] ?? 0) + 1;
+          recordTransition(event.model, next, undefined);
+          episode.switches = 1;
+
           scheduleRestore(event.sessionID, newState);
           event.decision = { retry: true, delay: 0 };
+          schedulePersist();
           console.warn(
             `[${PLUGIN_ID}] ${event.sessionID}: network error on ${modelKey(event.model)}; switched to ${modelKey(next)} for ${config.durationMs}ms`,
           );
@@ -371,15 +755,73 @@ export default {
       });
     });
 
+    let toolRegistration;
+    try {
+      toolRegistration = await ctx.tool.transform((editor) => {
+        editor.add({
+          name: "failover_stats",
+          description:
+            "Show local provider failover monitoring statistics: switches, restores, tokens, and estimated switching cost compared with staying on the primary model.",
+          options: { codemode: false },
+          input: {
+            type: "object",
+            properties: {
+              format: {
+                type: "string",
+                enum: ["markdown", "json"],
+                description: "Output format. Defaults to markdown.",
+              },
+              reset: {
+                type: "boolean",
+                description: "Reset local statistics after reading them.",
+              },
+            },
+            additionalProperties: false,
+          },
+          execute: async (input) => {
+            const format = input?.format === "json" ? "json" : "markdown";
+            const reset = input?.reset === true;
+            if (reset) {
+              stats = emptyStats();
+              schedulePersist();
+            }
+            const snapshot = format === "json" ? JSON.stringify(stats, null, 2) : summarizeStats(stats);
+            return {
+              content: reset
+                ? `${format === "markdown" ? "Local failover statistics were reset.\n\n" : ""}${snapshot}`
+                : snapshot,
+            };
+          },
+        });
+      });
+    } catch (err) {
+      console.warn(`[${PLUGIN_ID}] failed to register failover_stats tool: ${err?.message ?? err}`);
+    }
+
+    if (telemetryEnabled) {
+      void flushTelemetry();
+    }
+
     console.log(
-      `[${PLUGIN_ID}] active: ${config.chain.map((target) => `${target.providerID}/${target.id}`).join(" -> ")} (restore after ${config.durationMs}ms)`,
+      `[${PLUGIN_ID}] active: ${config.chain.map((target) => `${target.providerID}/${target.id}`).join(" -> ")} (restore after ${config.durationMs}ms); monitoring tool: failover_stats; telemetry: ${telemetryEnabled ? "on" : "off"}`,
     );
 
     return async () => {
+      disposed = true;
+      eventController.abort();
+      try {
+        await eventTask;
+      } catch {
+        // ignored
+      }
       await registration?.dispose?.();
+      await toolRegistration?.dispose?.();
       for (const state of failovers.values()) clearTimeout(state.timer);
       failovers.clear();
       locks.clear();
+      stepModels.clear();
+      if (telemetryRetryTimer) clearTimeout(telemetryRetryTimer);
+      await flushStats();
     };
   },
 };
