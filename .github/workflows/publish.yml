@@ -1,0 +1,83 @@
+name: Publish to npm
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: npm-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Use latest npm
+        run: npm install --global npm@latest
+
+      - name: Test
+        run: |
+          npm test
+          npm run check
+
+      - name: Resolve publish plan
+        id: plan
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          NAME=$(node -p "require('./package.json').name")
+          VERSION=$(node -p "require('./package.json').version")
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          if npm view "$NAME@$VERSION" version >/dev/null 2>&1; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "reason=$NAME@$VERSION is already published on npm" >> "$GITHUB_OUTPUT"
+          elif [ -n "${NPM_TOKEN:-}" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "mode=NPM_TOKEN" >> "$GITHUB_OUTPUT"
+            echo "reason=publishing $NAME@$VERSION with NPM_TOKEN" >> "$GITHUB_OUTPUT"
+          elif npm view "$NAME" version >/dev/null 2>&1; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "mode=npm trusted publishing (OIDC)" >> "$GITHUB_OUTPUT"
+            echo "reason=publishing $NAME@$VERSION with npm trusted publishing" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "reason=$NAME is not on npm yet and NPM_TOKEN secret is not configured. Publish 1.0.0 once manually, or add an NPM_TOKEN secret, then push a version bump." >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish summary
+        run: |
+          echo "### npm publish" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Package: ${{ steps.plan.outputs.name }}@${{ steps.plan.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Publish: ${{ steps.plan.outputs.publish }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Detail: ${{ steps.plan.outputs.reason }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=npm publish::${{ steps.plan.outputs.reason }}"
+
+      - name: Publish to npm
+        if: steps.plan.outputs.publish == 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            npm config delete //registry.npmjs.org/:_authToken >/dev/null 2>&1 || true
+            unset NODE_AUTH_TOKEN
+          fi
+          npm publish --access public --provenance

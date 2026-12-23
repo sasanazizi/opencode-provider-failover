@@ -92,6 +92,31 @@ npm run check
 
 ## Publishing
 
+### Automatic publishing (GitHub Actions)
+
+Pushing to `main` runs `.github/workflows/publish.yml`. It runs the tests and publishes the package when the version in `package.json` is not already on npm:
+
+1. Bump `version` in `package.json` (for example `npm version patch --no-git-tag-version`).
+2. Commit and push to `main`.
+3. The workflow publishes the new version to npm with provenance.
+
+Pushes that do not change the version are skipped cleanly without failing the workflow.
+
+#### Authentication
+
+The workflow supports two authentication modes:
+
+- **npm Trusted Publishing (recommended, no long-lived token):**
+  1. Publish the first version once manually (`npm publish --access public`).
+  2. On npmjs.com, open the package settings and add a Trusted Publisher:
+     - Publisher: GitHub Actions
+     - Repository: `sasanazizi/opencode-provider-failover`
+     - Workflow filename: `publish.yml`
+  3. Leave the `NPM_TOKEN` secret unset. The workflow already grants `id-token: write` and uses the latest npm CLI for OIDC trusted publishing.
+- **Granular npm access token:** add an npm granular access token with publish permission and "bypass 2FA" enabled as the repository secret `NPM_TOKEN` in GitHub (`Settings -> Secrets and variables -> Actions`). The workflow uses it automatically when present.
+
+### Manual publishing
+
 ```bash
 npm login
 npm publish --access public
