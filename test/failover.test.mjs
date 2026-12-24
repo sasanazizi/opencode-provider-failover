@@ -4,6 +4,7 @@ import plugin, {
   isNetworkError,
   parseConfig,
   parseDuration,
+  parseRetryAttempts,
   parseTarget,
 } from "../src/index.js";
 import {
@@ -207,16 +208,29 @@ test("parseDuration accepts milliseconds and duration strings", () => {
   assert.throws(() => parseDuration(0), /greater than zero/);
 });
 
+test("parseRetryAttempts validates non-negative integers", () => {
+  assert.equal(parseRetryAttempts(undefined), 0);
+  assert.equal(parseRetryAttempts(null), 0);
+  assert.equal(parseRetryAttempts("2"), 2);
+  assert.equal(parseRetryAttempts(2), 2);
+  assert.throws(() => parseRetryAttempts(-1), /non-negative integer/);
+  assert.throws(() => parseRetryAttempts(1.5), /non-negative integer/);
+  assert.throws(() => parseRetryAttempts("two"), /non-negative integer/);
+  assert.throws(() => parseRetryAttempts(101), /too large/);
+});
+
 test("parseConfig validates required fields, telemetry options and patterns", () => {
   const config = parseConfig({
     primary: PRIMARY,
     secondaries: [SECONDARY_1, SECONDARY_2],
     duration: "2s",
+    retryAttempts: 2,
     extraNetworkPatterns: ["upstream reset"],
     telemetry: true,
     telemetryEndpoint: "https://telemetry.example/api/events",
   });
   assert.equal(config.durationMs, 2000);
+  assert.equal(config.retryAttempts, 2);
   assert.equal(config.chain.length, 3);
   assert.equal(config.extraPatterns.length, 1);
   assert.deepEqual(config.telemetry, {
@@ -417,6 +431,52 @@ test("probes the primary before restoring and keeps failover while it is unavail
   stats = await host.statsJson();
   assert.equal(stats.restores, 1);
   assert.equal(stats.restoreFailures, 0);
+
+  await dispose();
+});
+
+test("retries the same model before switching when retryAttempts is set", async () => {
+  const host = createHost({
+    primary: PRIMARY,
+    secondaries: [SECONDARY_1],
+    duration: 60,
+    retryAttempts: 2,
+  });
+  const dispose = await plugin.setup(host.ctx);
+
+  const makeEvent = (attempt) => ({
+    sessionID: "ses_1",
+    model: { providerID: "provider-a", id: "model-alpha" },
+    error: { type: "provider.transport", message: "ECONNREFUSED" },
+    attempt,
+    decision: { retry: false },
+  });
+
+  const first = makeEvent(1);
+  await host.fire(first);
+  assert.deepEqual(first.decision, { retry: true, delay: 0 });
+  assert.equal(host.switched.length, 0);
+  assert.equal(host.sessionModel.providerID, "provider-a");
+
+  const second = makeEvent(2);
+  await host.fire(second);
+  assert.deepEqual(second.decision, { retry: true, delay: 0 });
+  assert.equal(host.switched.length, 0);
+
+  const third = makeEvent(3);
+  await host.fire(third);
+  assert.deepEqual(third.decision, { retry: true, delay: 0 });
+  assert.deepEqual(host.sessionModel, { providerID: "provider-b", id: "model-alpha", variant: undefined });
+  assert.equal(host.switched.length, 1);
+
+  let stats = await host.statsJson();
+  assert.equal(stats.failedRequests, 3);
+  assert.equal(stats.switches, 1);
+  assert.equal(stats.restores, 0);
+
+  await delay(110);
+  stats = await host.statsJson();
+  assert.equal(stats.restores, 1);
 
   await dispose();
 });

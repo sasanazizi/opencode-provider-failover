@@ -89,6 +89,25 @@ export function parseTarget(value, label = "target") {
   );
 }
 
+export function parseRetryAttempts(value) {
+  if (value === undefined || value === null || value === "") return 0;
+  const attempts = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+  if (
+    typeof attempts !== "number" ||
+    !Number.isFinite(attempts) ||
+    !Number.isInteger(attempts) ||
+    attempts < 0
+  ) {
+    throw new Error(
+      `options.retryAttempts must be a non-negative integer (got ${JSON.stringify(value)})`,
+    );
+  }
+  if (attempts > 100) {
+    throw new Error("options.retryAttempts is too large (maximum is 100)");
+  }
+  return attempts;
+}
+
 export function parseDuration(value) {
   if (value === undefined || value === null || value === "") {
     return DEFAULT_DURATION_MS;
@@ -161,6 +180,7 @@ export function parseConfig(raw) {
   );
 
   const durationMs = parseDuration(raw.durationMs ?? raw.duration);
+  const retryAttempts = parseRetryAttempts(raw.retryAttempts ?? raw.retries);
 
   const extraPatterns = (raw.extraNetworkPatterns ?? []).map((pattern, index) => {
     if (typeof pattern !== "string" || pattern.trim() === "") {
@@ -185,6 +205,7 @@ export function parseConfig(raw) {
     secondaries,
     chain: [primary, ...secondaries],
     durationMs,
+    retryAttempts,
     extraPatterns,
     telemetry: {
       enabled: raw.telemetry === true,
@@ -713,6 +734,8 @@ export default {
         if (failedIndex === -1) return;
 
         const errorType = errorTypeOf(event.error);
+        const attempt = Number.isFinite(event.attempt) ? event.attempt : 1;
+        const shouldRetrySame = config.retryAttempts > 0 && attempt <= config.retryAttempts;
         try {
           const state = failovers.get(event.sessionID);
           if (state) {
@@ -722,6 +745,14 @@ export default {
             );
 
             if (failedIndex === currentIndex) {
+              if (shouldRetrySame) {
+                event.decision = { retry: true, delay: 0 };
+                schedulePersist();
+                console.warn(
+                  `[${PLUGIN_ID}] ${event.sessionID}: network error on ${modelKey(event.model)}; retry attempt ${attempt}/${config.retryAttempts} on same model`,
+                );
+                return;
+              }
               const next = nextAvailable(models, chain, failedIndex + 1);
               if (!next) {
                 schedulePersist();
@@ -754,6 +785,16 @@ export default {
             }
 
             schedulePersist();
+            return;
+          }
+
+          if (shouldRetrySame) {
+            recordFailure(errorType, undefined);
+            event.decision = { retry: true, delay: 0 };
+            schedulePersist();
+            console.warn(
+              `[${PLUGIN_ID}] ${event.sessionID}: network error on ${modelKey(event.model)}; retry attempt ${attempt}/${config.retryAttempts} on same model`,
+            );
             return;
           }
 
@@ -844,7 +885,7 @@ export default {
     }
 
     console.log(
-      `[${PLUGIN_ID}] active: ${config.chain.map((target) => `${target.providerID}/${target.id}`).join(" -> ")} (probe primary and restore after ${config.durationMs}ms); monitoring tool: failover_stats; telemetry: ${telemetryEnabled ? "on" : "off"}`,
+      `[${PLUGIN_ID}] active: ${config.chain.map((target) => `${target.providerID}/${target.id}`).join(" -> ")} (retry attempts: ${config.retryAttempts}; probe primary and restore after ${config.durationMs}ms); monitoring tool: failover_stats; telemetry: ${telemetryEnabled ? "on" : "off"}`,
     );
 
     return async () => {
