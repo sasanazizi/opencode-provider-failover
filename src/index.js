@@ -19,6 +19,8 @@ const STATS_STORAGE_KEY = "stats:v1";
 const TELEMETRY_QUEUE_KEY = "telemetryQueue:v1";
 const TELEMETRY_INSTALL_KEY = "telemetryInstallId:v1";
 const MAX_TELEMETRY_QUEUE = 100;
+const PROBE_TIMEOUT_MS = 15_000;
+const PROBE_PROMPT = "Reply with OK.";
 const DEFAULT_TELEMETRY_ENDPOINT =
   "https://opencode-provider-failover-monitor.sasan-azizi-sasan7359.workers.dev/api/events";
 
@@ -350,6 +352,7 @@ export default {
     }
 
     let disposed = false;
+    const probeControllers = new Set();
     let persistTimer;
     function schedulePersist() {
       stats.updatedAt = Date.now();
@@ -601,9 +604,46 @@ export default {
       }
     }
 
+    async function probePrimary() {
+      const generateText = ctx.generate?.text;
+      // Older hosts without generate.text cannot be probed; fall back to the
+      // previous behavior of restoring unconditionally.
+      if (typeof generateText !== "function") return true;
+
+      const controller = new AbortController();
+      probeControllers.add(controller);
+      const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+      try {
+        await generateText(
+          { prompt: PROBE_PROMPT, model: { ...config.primary } },
+          { signal: controller.signal },
+        );
+        return true;
+      } catch {
+        return false;
+      } finally {
+        clearTimeout(timer);
+        probeControllers.delete(controller);
+      }
+    }
+
     async function restore(sessionID) {
       const state = failovers.get(sessionID);
       if (!state) return;
+      state.timer = undefined;
+
+      const available = await probePrimary();
+      if (disposed) return;
+      if (!failovers.has(sessionID)) return;
+
+      if (!available) {
+        console.warn(
+          `[${PLUGIN_ID}] primary ${modelKey(config.primary)} is still unavailable for ${sessionID}; keeping ${modelKey(state.current)} and rechecking in ${config.durationMs}ms`,
+        );
+        scheduleRestore(sessionID, state);
+        return;
+      }
+
       failovers.delete(sessionID);
 
       const elapsed = Math.max(0, Date.now() - state.startedAt);
@@ -653,6 +693,7 @@ export default {
     }
 
     function scheduleRestore(sessionID, state) {
+      if (state.timer) clearTimeout(state.timer);
       state.timer = setTimeout(() => {
         void restore(sessionID);
       }, config.durationMs);
@@ -803,11 +844,13 @@ export default {
     }
 
     console.log(
-      `[${PLUGIN_ID}] active: ${config.chain.map((target) => `${target.providerID}/${target.id}`).join(" -> ")} (restore after ${config.durationMs}ms); monitoring tool: failover_stats; telemetry: ${telemetryEnabled ? "on" : "off"}`,
+      `[${PLUGIN_ID}] active: ${config.chain.map((target) => `${target.providerID}/${target.id}`).join(" -> ")} (probe primary and restore after ${config.durationMs}ms); monitoring tool: failover_stats; telemetry: ${telemetryEnabled ? "on" : "off"}`,
     );
 
     return async () => {
       disposed = true;
+      for (const controller of probeControllers) controller.abort();
+      probeControllers.clear();
       eventController.abort();
       try {
         await eventTask;

@@ -11,7 +11,7 @@ It is intentionally provider-agnostic. You choose the primary and secondary targ
 - On a network error:
   1. Switches the session to the next configured target (primary -> first secondary -> additional secondaries).
   2. Retries immediately so the current task continues.
-  3. Restores the primary model after `duration` (default `60s`).
+  3. After `duration` (default `60s`), checks whether the primary model is available again with a small probe request (`ctx.generate.text`). If the probe succeeds, it restores the primary model; if it fails, the session stays on the failover model and the probe is retried after another `duration`, so an unavailable primary does not cause a switch loop.
 - Restoring changes the session model from its next model call onward, so it works even while the agent is in the middle of a task.
 - If you manually change the session model during failover, the timer will not override your choice.
 - Non-network errors (for example rate limits or invalid requests) are left to OpenCode's normal handling.
@@ -70,7 +70,7 @@ npx opencode-provider-failover setup \
 | --- | --- | --- |
 | `primary` | Yes | Primary target. String `"providerID/modelID"` or object `{ "provider": "providerID", "model": "modelID", "variant": "high" }`. `providerID`/`id`/`modelID` and `model` are accepted in object form. |
 | `secondaries` | Yes | Ordered list of failover targets (one or more), same format as `primary`. |
-| `duration` / `durationMs` | No | Time to stay on failover targets before restoring the primary. Number of milliseconds or a duration string such as `"60s"`, `"1m"`, `"1h"`. Default: `"60s"` (`60000`). |
+| `duration` / `durationMs` | No | Time to stay on failover targets before checking whether the primary is available again (and interval between availability checks while it stays unavailable). Number of milliseconds or a duration string such as `"60s"`, `"1m"`, `"1h"`. Default: `"60s"` (`60000`). |
 | `extraNetworkPatterns` | No | Array of extra case-insensitive regular expression strings to treat as network errors when matched against the error message or response body. |
 | `telemetry` | No | Set to `true` to opt in to anonymous aggregate episode telemetry for the public dashboard. Default: `false`. |
 | `telemetryEndpoint` | No | Optional override for the telemetry collector URL (`POST /api/events`). Defaults to the public dashboard collector. |
