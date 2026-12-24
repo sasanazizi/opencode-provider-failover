@@ -1,6 +1,6 @@
 {
   "name": "opencode-provider-failover",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "OpenCode plugin that fails over to a secondary provider/model on network errors, returns to the primary after a configurable duration, and monitors failover and switching costs.",
   "type": "module",
   "exports": {

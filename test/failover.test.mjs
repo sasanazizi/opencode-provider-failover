@@ -47,6 +47,8 @@ function createHost(options, models) {
   const events = [];
   const tools = [];
   const storage = new Map();
+  const probeCalls = [];
+  let primaryAvailable = true;
   let hookCallback;
   let disposed = false;
 
@@ -97,6 +99,15 @@ function createHost(options, models) {
         return { data: catalog };
       },
     },
+    generate: {
+      async text(input) {
+        probeCalls.push(input);
+        if (!primaryAvailable) {
+          throw Object.assign(new Error("connect ECONNREFUSED"), { type: "provider.transport" });
+        }
+        return { data: { text: "OK" } };
+      },
+    },
     session: {
       async hook(name, callback) {
         assert.equal(name, "retry");
@@ -125,6 +136,10 @@ function createHost(options, models) {
     switched,
     storage,
     tools,
+    probeCalls,
+    setPrimaryAvailable(value) {
+      primaryAvailable = value;
+    },
     get sessionModel() {
       return sessionModel;
     },
@@ -349,6 +364,59 @@ test("advances through multiple secondaries while keeping one restore timer", as
   assert.equal(stats.failedRequests, 2);
   assert.equal(stats.byTransition["provider-a/model-alpha -> provider-b/model-alpha"], 1);
   assert.equal(stats.byTransition["provider-b/model-alpha -> provider-c/model-beta"], 1);
+
+  await dispose();
+});
+
+test("probes the primary before restoring and keeps failover while it is unavailable", async () => {
+  const host = createHost({
+    primary: PRIMARY,
+    secondaries: [SECONDARY_1],
+    duration: 60,
+  });
+  host.setPrimaryAvailable(false);
+  const dispose = await plugin.setup(host.ctx);
+
+  const event = {
+    sessionID: "ses_1",
+    model: { providerID: "provider-a", id: "model-alpha" },
+    error: { type: "provider.transport", message: "ECONNREFUSED" },
+    attempt: 1,
+    decision: { retry: false },
+  };
+  await host.fire(event);
+  assert.deepEqual(host.sessionModel, { providerID: "provider-b", id: "model-alpha", variant: undefined });
+
+  // After duration the probe fails, so the session stays on the secondary.
+  await delay(110);
+  assert.equal(host.probeCalls.length >= 1, true);
+  assert.deepEqual(host.probeCalls[0].model, { providerID: "provider-a", id: "model-alpha" });
+  assert.deepEqual(host.sessionModel, { providerID: "provider-b", id: "model-alpha", variant: undefined });
+  assert.equal(host.switched.length, 1);
+
+  // The probe keeps retrying on later duration ticks.
+  const probesBefore = host.probeCalls.length;
+  await delay(110);
+  assert.equal(host.probeCalls.length > probesBefore, true);
+  assert.deepEqual(host.sessionModel, { providerID: "provider-b", id: "model-alpha", variant: undefined });
+
+  let stats = await host.statsJson();
+  assert.equal(stats.restores, 0);
+  assert.equal(stats.restoreFailures, 0);
+  assert.equal(stats.switches, 1);
+
+  // Once the primary recovers, the next probe restores the session.
+  host.setPrimaryAvailable(true);
+  assert.ok(
+    await waitFor(
+      () => host.sessionModel.providerID === "provider-a" && host.sessionModel.id === "model-alpha",
+      500,
+    ),
+  );
+  assert.equal(host.switched.length, 2);
+  stats = await host.statsJson();
+  assert.equal(stats.restores, 1);
+  assert.equal(stats.restoreFailures, 0);
 
   await dispose();
 });
